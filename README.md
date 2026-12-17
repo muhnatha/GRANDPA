@@ -172,10 +172,10 @@ therefore specific to the language component.
 
 ### Takeaways
 
-- **RQ1 (language grounding):** partially restored on π0.5 (+3.25 pp OOD, +14.5% relative). There is no consistent effect on π0.
-- **RQ2 (motor competence):** kept on π0.5 (ID TSR rises slightly). On π0, ID TSR drops by up to 2.55 pp.
-- **RQ3 (weight space):** both models are linearly mode-connected (B = 0). However, a zero barrier alone does not predict a closed-loop benefit.
-- **RQ4 (vision encoder):** vision merging is not a better route. It costs ID performance, especially on long-horizon LIBERO-10.
+- **Language-only merging partially restores instruction following on π0.5.** OOD success rises by +3.25 pp (+14.5% relative) at α_l = 0.8, mostly because the model picks the object named in the instruction more often. It has no consistent effect on π0.
+- **On π0.5, the gain does not cost task performance.** In-distribution success even rises slightly. On π0, it drops by up to 2.55 pp.
+- **The VLM and the fine-tuned VLA sit in the same loss basin.** Interpolating between them has no loss barrier (B = 0) for either model. However, a zero barrier alone does not predict a closed-loop benefit.
+- **Merging the vision encoder is not a better route.** It hurts in-distribution performance, especially on long-horizon LIBERO-10, so the benefit is specific to the language backbone.
 
 Limitations: the experiments cover two models from one family with the same base VLM, in simulation only. Since the
 best π0.5 setting is at the lowest α_l tested (0.8), larger gains may exist below 0.8.
