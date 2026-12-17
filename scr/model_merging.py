@@ -1,3 +1,13 @@
+"""Merge a pi0 / pi0.5 VLA with its PaliGemma VLM backbone by per-component linear interpolation.
+
+Each parameter is assigned to one merge group (vision, llm, action_expert, aux_action) and
+interpolated as (1 - alpha) * VLM + alpha * VLA, so alpha = 1 keeps the VLA and alpha = 0 takes the VLM.
+
+    python scr/model_merging.py --config-name pi05_libero \
+        --vla-checkpoint gs://openpi-assets/checkpoints/pi05_libero \
+        --vlm-checkpoint paligemma-3b-pt-224.npz --alpha-l 1.0 0.9 0.8 --out-root merged/
+"""
+
 import dataclasses
 import json
 import logging
@@ -19,6 +29,7 @@ import openpi.shared.array_typing as at
 from openpi.training import config as _config
 
 
+# A set of parameters (selected by regex on the flattened key) that shares one mixing coefficient.
 @dataclasses.dataclass(frozen=True)
 class MergeGroup:
     name: str
@@ -27,6 +38,7 @@ class MergeGroup:
     exclude_patterns: tuple[str, ...] = ()
 
 
+# Every model parameter must match exactly one group. "_1" marks the action-expert Gemma weights.
 MERGE_GROUPS: tuple[MergeGroup, ...] = (
     MergeGroup(
         name="vision",
@@ -54,7 +66,7 @@ MERGE_GROUPS: tuple[MergeGroup, ...] = (
     ),
 )
 
-# validate the value of the coefficients and the number of checkpoints provided
+# Coefficients must lie in [0, 1], sum to 1, and match the number of checkpoints.
 def validate_merging_coefficients(coeffs: list[float], checkpoint_dirs: list[pathlib.Path | str]) -> None:
     assert all(0 <= w <= 1 for w in coeffs), "All coefficients must be in the range [0, 1]"
     assert abs(sum(coeffs) - 1.0) < 1e-6, "The sum of coefficients must be equal to 1"
@@ -76,7 +88,6 @@ def validate_params_list(
             check_dtypes=check_dtypes,
         )
 
-#  merge model by initializing the merged model with the first set of parameters and then applying the linear interpolation to the rest of the parameter sets.
 def linearly_merge_params(params_list: list[at.Params], mixing_coefficients: list[float]) -> at.Params:
     """Compute a weighted average of parameter pytrees."""
     logging.info(f"Merging {len(params_list)} param sets with coefficients: {mixing_coefficients}")
@@ -84,7 +95,6 @@ def linearly_merge_params(params_list: list[at.Params], mixing_coefficients: lis
         raise ValueError("At least one parameter pytree is required")
     if len(params_list) != len(mixing_coefficients):
         raise ValueError("Expected one coefficient per parameter pytree")
-    # jax.tree.map is used to apply the mixing coefficients to each parameter in the pytrees.
     merged = jax.tree.map(
         lambda x: jnp.asarray(x, dtype=jnp.float32) * mixing_coefficients[0],
         params_list[0],
@@ -97,11 +107,11 @@ def linearly_merge_params(params_list: list[at.Params], mixing_coefficients: lis
         )
     return merged
 
-# flattened parameter keys are tuples of strings, so we join them with a slash to create a string representation of the key.
+# Flattened key tuple -> "a/b/c" string for regex matching.
 def _key_to_str(key: tuple[Any, ...]) -> str:
     return "/".join(str(part) for part in key)
 
-# Check if a flattened parameter key matches the include and exclude patterns for a merge group.
+# True if the key matches all include patterns and no exclude pattern.
 def _matches_patterns(
     key_str: str,
     include_patterns: tuple[str, ...] | list[str],
@@ -135,7 +145,7 @@ def _classify_key(key: tuple[Any, ...]) -> tuple[MergeGroup, ...]:
         if _matches_patterns(key_str, group.include_patterns, group.exclude_patterns)
     )
 
-# Validate that every expected parameter key is matched by exactly one merge group.
+# Every expected parameter must belong to exactly one merge group.
 def _validate_group_coverage(expected_flat: dict[tuple[Any, ...], Any], label: str = "model") -> None:
     unassigned = []
     overlaps = {}
@@ -160,26 +170,55 @@ def _validate_group_coverage(expected_flat: dict[tuple[Any, ...], Any], label: s
             f"{label}: {len(overlaps)} parameters matched by more than one merge group:\n{formatted}"
         )
 
-# Return a flattened dict of the expected parameters for the model defined in the training config.
+# Flattened (abstract) parameter tree of the model in the training config.
 def _expected_flat_params(train_config: _config.TrainConfig) -> dict[tuple[Any, ...], Any]:
     model = nnx.eval_shape(train_config.model.create, jax.random.key(0))
     return traverse_util.flatten_dict(nnx.state(model).to_pure_dict())
 
-# convert everything to local path 
+# Download a public gs:// file/folder into the openpi cache anonymously.
+# (openpi's gsutil path picks up Colab's VM credentials and gets a 401; the buckets are public.)
+def _download_gcs_anonymous(url: str) -> pathlib.Path:
+    import gcsfs
+    from openpi.shared import download
+
+    remote_root = url[len("gs://"):].rstrip("/")
+    local = download.get_cache_dir() / remote_root
+    if local.exists():
+        return local
+
+    fs = gcsfs.GCSFileSystem(token="anon")
+    partial = local.with_name(local.name + ".partial")  # leftover from a failed attempt is cleared
+    if partial.is_dir():
+        shutil.rmtree(partial)
+    elif partial.exists():
+        partial.unlink()
+    partial.parent.mkdir(parents=True, exist_ok=True)
+
+    if fs.isfile(remote_root):
+        logging.info("Downloading %s (anonymous)", url)
+        fs.get_file(remote_root, str(partial))
+    else:
+        files = [f for f in fs.find(remote_root) if not f.endswith("/")]
+        if not files:
+            raise FileNotFoundError(f"Nothing found at {url}")
+        logging.info("Downloading %s (%d files, anonymous) to %s", url, len(files), local)
+        for index, remote in enumerate(files, start=1):
+            dest = partial / remote[len(remote_root):].lstrip("/")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fs.get_file(remote, str(dest))
+            if index % 50 == 0 or index == len(files):
+                logging.info("  %d/%d files", index, len(files))
+    partial.rename(local)
+    return local
+
+
+# gs:// -> cached local path; local paths pass through.
 def _resolve_local_path(checkpoint: pathlib.Path | str) -> pathlib.Path:
     checkpoint_str = str(checkpoint)
     if checkpoint_str.startswith("gs://"):
-        from openpi.shared import download
-
-        download_kwargs = (
-            {"gs": {"token": "anon"}}
-            if "vertex-model-garden-paligemma-us" in checkpoint_str
-            else {}
-        )
-        return pathlib.Path(download.maybe_download(checkpoint_str, **download_kwargs))
+        return _download_gcs_anonymous(checkpoint_str)
     return pathlib.Path(checkpoint)
 
-# Load a PaliGemma JAX .npz checkpoint and convert it to an openpi-style params tree.
 def load_paligemma_params(
     checkpoint: pathlib.Path | str,
     *,
@@ -203,17 +242,15 @@ def load_paligemma_params(
     cast = (lambda x: jnp.asarray(x)) if dtype is None else (lambda x: jnp.asarray(x, dtype=dtype))
     return {"PaliGemma": jax.tree.map(cast, paligemma)}
 
-# restore parameters from a checkpoint, which can be either a PaliGemma .npz file or an openpi-style params directory.
-# dtype=None keeps each checkpoint's stored dtype; values are upcast to fp32 per key during the merge.
+# Restore a PaliGemma .npz or an openpi params dir. dtype=None keeps the stored dtype.
 def _restore_params(checkpoint: pathlib.Path | str, *, dtype: jnp.dtype | None = None) -> at.Params:
-    # paligemma checkpoints
     checkpoint_str = str(checkpoint)
     if checkpoint_str.startswith("gs://"):
         if checkpoint_str.endswith(".npz"):
             return load_paligemma_params(checkpoint_str, dtype=dtype)
-        return _model.restore_params(f"{checkpoint_str.rstrip('/')}/params", dtype=dtype)
+        # download first: orbax reading gs:// directly fails on Colab with a 401
+        return _model.restore_params(_resolve_local_path(checkpoint_str) / "params", dtype=dtype)
 
-    # openpi checkpoints
     path = pathlib.Path(checkpoint)
     if path.is_file() and path.suffix == ".npz":
         return load_paligemma_params(path, dtype=dtype)
@@ -228,19 +265,18 @@ def _restore_params(checkpoint: pathlib.Path | str, *, dtype: jnp.dtype | None =
         f"Could not find an openpi params directory or a single PaliGemma .npz under {checkpoint}"
     )
 
-# overlay VLM parameters with VLA parameters, checking for missing or unexpected keys and shape mismatches.
+# Fill a vision/language-only VLM tree with the VLA's remaining params, checking keys and shapes.
 def _overlay_partial_params(
     partial_params: at.Params,
     reference_params: at.Params,
     expected_flat: dict[tuple[Any, ...], Any],
 ) -> at.Params:
-    # Flatten the reference and partial parameter trees to compare keys and shapes.
     flat_reference = traverse_util.flatten_dict(reference_params)
     flat_partial = traverse_util.flatten_dict(partial_params)
     expected_keys = set(expected_flat)
     partial_keys = set(flat_partial)
 
-    # keys that are in VLM, but not in VLA, are unexpected. ERROR bounds
+    # VLM keys the model does not have
     unexpected = partial_keys - expected_keys
     if unexpected:
         formatted = "\n".join(f"  {_key_to_str(key)}" for key in sorted(unexpected)[:20])
@@ -248,7 +284,7 @@ def _overlay_partial_params(
             f"Partial checkpoint contains {len(unexpected)} keys that are not part of the model:\n{formatted}"
         )
 
-    # prevent VLM checkpoints that has parameters outside of vision and language
+    # the VLM may only provide vision / language params
     partial_groups = {
         group.name for key in partial_keys for group in _classify_key(key)
     }
@@ -259,7 +295,7 @@ def _overlay_partial_params(
             f"found groups {sorted(disallowed_groups)}"
         )
 
-    # Check for missing required keys for VLM
+    # ... and must provide all of them
     required_keys = {
         key
         for key in expected_keys
@@ -272,20 +308,17 @@ def _overlay_partial_params(
             f"Partial checkpoint is missing {len(missing)} required vision/language keys:\n{formatted}"
         )
 
-    # merge the missing keys from the reference into the partial
+    # start from the VLA, overwrite with VLM values
     merged = dict(flat_reference)
     shape_mismatches = []
     for key, value in flat_partial.items():
         reference_value = flat_reference[key]
         value_shape = tuple(jnp.shape(value))
         reference_shape = tuple(jnp.shape(reference_value))
-        # check shape mismatches and raise an error if any are found
         if value_shape != reference_shape:
             shape_mismatches.append(
                 f"  {_key_to_str(key)}: expected {reference_shape}, got {value_shape}"
             )
-        # override the reference value with the partial value (kept in its stored dtype;
-        # it is upcast per key during the merge)
         merged[key] = value
 
     if shape_mismatches:
@@ -294,15 +327,13 @@ def _overlay_partial_params(
             f"Partial checkpoint has {len(shape_mismatches)} shape mismatches:\n{formatted}"
         )
 
-    # return the merged parameters as a nested dictionary
     return traverse_util.unflatten_dict(merged)
 
-# ensuring all checkpoints have the same set of parameters
+# Make every checkpoint a full tree by overlaying partial (VLM) ones onto the single full VLA.
 def _normalize_partial_checkpoints(
     params_list: list[at.Params],
     expected_flat: dict[tuple[Any, ...], Any],
 ) -> list[at.Params]:
-    # Identify which checkpoints are full and which are partial based on the expected parameter keys
     expected_keys = set(expected_flat)
     flat_params_list = [traverse_util.flatten_dict(params) for params in params_list]
     full_indices = [
@@ -311,16 +342,13 @@ def _normalize_partial_checkpoints(
     partial_indices = [
         index for index, flat_params in enumerate(flat_params_list) if set(flat_params) != expected_keys
     ]
-    # if no partial, just return the params_list
     if not partial_indices:
         return params_list
-    # need at least one full checkpoint as reference to overlay the partials onto
     if len(full_indices) != 1:
         raise ValueError(
             "When merging a partial VLM checkpoint, exactly one full VLA checkpoint is required "
             f"as a reference; found {len(full_indices)} full checkpoints"
         )
-    # overlay the partial checkpoints
     reference = params_list[full_indices[0]]
     for index in partial_indices:
         params_list[index] = _overlay_partial_params(
@@ -328,7 +356,7 @@ def _normalize_partial_checkpoints(
         )
     return params_list
 
-# validate the model variant and its configuration 
+# Catch a pi0 config paired with a pi0.5 checkpoint (or vice versa).
 def _validate_model_variant(
     train_config: _config.TrainConfig,
     flat_params: dict[tuple[Any, ...], Any],
@@ -347,7 +375,7 @@ def _validate_model_variant(
     if not is_pi05 and not has_state_proj:
         raise ValueError("Config is pi0 but the checkpoint has no state_proj parameters")
 
-# merge specific group parameters from multiple flattened parameter dictionaries using the provided coefficients.
+# Weighted sum of one group's params: math in merge_dtype (fp32), result stored in out_dtype.
 def _merge_group_params(
     flat_params_list: list[dict[tuple[Any, ...], Any]],
     coefficients: list[float],
@@ -355,12 +383,10 @@ def _merge_group_params(
     merge_dtype: jnp.dtype,
     out_dtype: jnp.dtype,
 ) -> dict[tuple[Any, ...], Any]:
-    # filter checkpoint keys to only include the needed one
     filtered_params = [
         _filter_keys_for_group(flat_params, group) for flat_params in flat_params_list
     ]
-    # collect all unique keys across the filtered parameter dictionaries
-    all_keys = set() 
+    all_keys = set()
     for filtered in filtered_params:
         all_keys.update(filtered)
 
@@ -369,9 +395,7 @@ def _merge_group_params(
         values = []
         weights = []
         missing_weight = 0.0
-        # collect the values and weights for each checkpoint
         for filtered, coefficient in zip(filtered_params, coefficients):
-            # if the key is in the filtered parameters, add its value and weight
             if key in filtered:
                 values.append(filtered[key])
                 weights.append(float(coefficient))
@@ -383,7 +407,6 @@ def _merge_group_params(
                 f"Group {group.name!r} parameter {_key_to_str(key)} is missing from a checkpoint "
                 f"with non-zero mixing weight {missing_weight}"
             )
-        # model merge by roll-sum of the values and weights, then compute the weighted sum
         result = None
         for value, weight in zip(values, weights):
             if weight == 0:
@@ -391,14 +414,13 @@ def _merge_group_params(
             term = jnp.asarray(value, dtype=merge_dtype) * weight
             result = term if result is None else result + term
 
-        # save the merged result if it is not None: math in merge_dtype (fp32),
-        # stored in out_dtype right away so only one fp32 tensor is alive at a time
+        # cast right away so only one fp32 tensor is alive at a time
         if result is not None:
             merged[key] = result.astype(out_dtype)
 
     return merged
 
-# merge params by groups
+# Merge every group and make sure no parameter comes out of two groups.
 def _merge_params_by_groups(
     flat_params_list: list[dict[tuple[Any, ...], Any]],
     coefficients_by_group: dict[str, list[float]],
@@ -414,22 +436,19 @@ def _merge_params_by_groups(
             merge_dtype,
             out_dtype,
         )
-        # check for overlapping keys between the already merged parameters and the newly merged group parameters
         overlap = set(merged) & set(group_merged)
         if overlap:
             formatted = "\n".join(f"  {_key_to_str(key)}" for key in sorted(overlap)[:20])
             raise ValueError(
                 f"{len(overlap)} parameters were produced by more than one merge group:\n{formatted}"
             )
-        
         merged.update(group_merged)
     return merged
 
-# Check that the merged state has no abstract leaves, which would indicate missing parameters.
+# A leftover ShapeDtypeStruct leaf means a parameter was never filled in.
 def _check_no_abstract_leaves(state: nnx.State) -> None:
     flat_state = traverse_util.flatten_dict(state.to_pure_dict())
     abstract = [
-        # after merging, there should be no jax.ShapeDtypeStruct leaves; if there are, it failed
         key for key, value in flat_state.items() if isinstance(value, jax.ShapeDtypeStruct)
     ]
     if abstract:
@@ -438,7 +457,6 @@ def _check_no_abstract_leaves(state: nnx.State) -> None:
             f"{len(abstract)} parameters were not replaced by merged weights:\n{formatted}"
         )
 
-# return mixing coeff of [VLM, VLA] for each group
 def mixing_coefficients(
     alpha_v: float = 1.0,
     alpha_l: float = 1.0,
@@ -459,7 +477,7 @@ def mixing_coefficients(
     }
 
 
-# checkpoints restored and validated once, so many coefficient settings can be merged without reloading
+# Checkpoints loaded once, so many alpha settings can be merged without reloading.
 @dataclasses.dataclass
 class MergeInputs:
     train_config: _config.TrainConfig
@@ -467,7 +485,7 @@ class MergeInputs:
     expected_flat: dict[tuple[Any, ...], Any]
 
 
-# pick each group's coefficient list out of the mixing_coefficients() dict
+# Group name -> coefficient list, from a mixing_coefficients() dict.
 def _coefficients_by_group(merging_fn_kwargs: dict[str, Any]) -> dict[str, list[float]]:
     return {group.name: merging_fn_kwargs[group.coefficient_key] for group in MERGE_GROUPS}
 
@@ -477,17 +495,12 @@ def load_merge_inputs(
     checkpoint_dirs: list[pathlib.Path | str],
 ) -> MergeInputs:
     """Restore and validate the checkpoints once. Order must match the coefficient lists."""
-    # validate that the expected parameters are covered by the merge groups
     expected_flat = _expected_flat_params(train_config)
     _validate_group_coverage(expected_flat)
 
-    # restore the parameters from each checkpoint, keeping their stored dtype
     params_list = [_restore_params(checkpoint, dtype=None) for checkpoint in checkpoint_dirs]
-    # overlay partial checkpoints onto the full checkpoint to ensure all have the same keys
     params_list = _normalize_partial_checkpoints(params_list, expected_flat)
-    # validate the merged parameters
     validate_params_list(train_config, params_list)
-    # validate the model variant against the first set of parameters
     _validate_model_variant(train_config, traverse_util.flatten_dict(params_list[0]))
 
     return MergeInputs(
@@ -503,19 +516,18 @@ def merge_loaded(
     merge_dtype: jnp.dtype = jnp.float32,
 ) -> nnx.Module:
     """Merge already-loaded checkpoints with one set of per-group coefficients."""
-    # validate the merging coeff
     for coefficients in coefficients_by_group.values():
         validate_merging_coefficients(coefficients, inputs.flat_params_list)
 
     train_config = inputs.train_config
     expected_flat = inputs.expected_flat
-    # merge the parameters by group: math in merge_dtype (fp32), stored in the inference dtype (bf16)
+    # fp32 math, stored in the model's inference dtype (bf16)
     inference_dtype = jnp.dtype(getattr(train_config.model, "dtype", jnp.bfloat16) or jnp.bfloat16)
     merged_params = _merge_params_by_groups(
         inputs.flat_params_list, coefficients_by_group, jnp.dtype(merge_dtype), inference_dtype
     )
 
-    # exact key-set check, check only the key
+    # merged key set must equal the model's
     expected_keys = set(expected_flat)
     merged_keys = set(merged_params)
     missing = expected_keys - merged_keys
@@ -534,8 +546,7 @@ def merge_loaded(
             )
         raise ValueError("\n".join(problems))
 
-    # rebuild the model on a fresh abstract skeleton (replace_by_pure_dict mutates the state,
-    # so the skeleton must not be shared between merges)
+    # fresh skeleton per merge: replace_by_pure_dict mutates the state
     new_partial_params = traverse_util.unflatten_dict(merged_params)
     model = nnx.eval_shape(train_config.model.create, jax.random.key(0))
     graphdef, state = nnx.split(model)
@@ -558,14 +569,13 @@ def multimodal_linear_interpolation(
     coefficients_by_group = _coefficients_by_group(merging_fn_kwargs)
     merge_dtype = jnp.dtype(merging_fn_kwargs.get("merge_dtype", jnp.float32))
 
-    # validate the merging coeff before spending time on loading
+    # fail fast, before the slow checkpoint loading
     for coefficients in coefficients_by_group.values():
         validate_merging_coefficients(coefficients, checkpoint_dirs)
 
     inputs = load_merge_inputs(train_config, checkpoint_dirs)
     return merge_loaded(inputs, coefficients_by_group, merge_dtype)
 
-# initialize the merging of VLA and VLM 
 def merge_vla_with_vlm(
     train_config: _config.TrainConfig,
     vla_checkpoint: pathlib.Path | str,
@@ -601,7 +611,6 @@ def merge_vla_with_vlm(
 # Saving
 # ---------------------------------------------------------------------------
 
-# save a merged model in the openpi checkpoint layout: <out_dir>/params (+ assets, merge_config.json)
 def save_merged_checkpoint(
     model: nnx.Module,
     out_dir: pathlib.Path | str,
@@ -622,12 +631,11 @@ def save_merged_checkpoint(
         shutil.rmtree(out_dir)
     out_dir.mkdir(parents=True)
 
-    # same layout that openpi.models.model.restore_params() reads
     params = nnx.state(model).to_pure_dict()
     with ocp.PyTreeCheckpointer() as ckptr:
         ckptr.save(out_dir / "params", {"params": params})
 
-    # norm stats etc., so serve_policy / LIBERO eval can use this directory directly
+    # norm stats, so the dir can be served directly
     vla_local = _resolve_local_path(vla_checkpoint)  # gs:// -> cached local directory
     if (vla_local / "assets").is_dir():
         shutil.copytree(vla_local / "assets", out_dir / "assets")
@@ -638,7 +646,7 @@ def save_merged_checkpoint(
     return out_dir
 
 
-# parameter -> merge group table, so the mapping used for every merge is recorded
+# Record which group every parameter was assigned to.
 def write_merge_mapping(expected_flat: dict[tuple[Any, ...], Any], path: pathlib.Path | str) -> None:
     table = {
         _key_to_str(key): {
@@ -650,7 +658,7 @@ def write_merge_mapping(expected_flat: dict[tuple[Any, ...], Any], path: pathlib
     pathlib.Path(path).write_text(json.dumps(table, indent=2))
 
 
-# pack a directory into one uncompressed .tar (bf16 weights barely compress) for a single download
+# Pack a dir into one uncompressed .tar (bf16 weights barely compress).
 def tar_dir(directory: pathlib.Path) -> pathlib.Path:
     tar_path = directory.parent / f"{directory.name}.tar"  # not with_suffix: the name contains dots
     with tarfile.open(tar_path, "w") as tar:
@@ -666,6 +674,7 @@ def main(argv: list[str] | None = None) -> None:
     import argparse
     import itertools
     import resource
+    import sys
 
     parser = argparse.ArgumentParser(
         description="Merge a pi0/pi0.5 VLA with a PaliGemma VLM and save each result "
@@ -682,25 +691,50 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--out-root", required=True, help="directory that receives one subdir per merge")
     parser.add_argument("--tar", action="store_true", help="also pack each merged model into a .tar")
     parser.add_argument("--overwrite", action="store_true", help="replace existing output dirs")
+    parser.add_argument("--copy-to", default=None,
+                        help="after each merge, copy the .tar here (e.g. a mounted Google Drive folder) and "
+                        "delete the local folder + tar; merges whose .tar is already here are skipped "
+                        "(so a rerun resumes). Requires --tar")
     args = parser.parse_args(argv)
+    if args.copy_to and not args.tar:
+        parser.error("--copy-to requires --tar")
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    # force=True: openpi/jax already installed a root handler that would hide INFO lines
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", force=True)
 
     def peak_rss_gb() -> float:
-        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1e6  # Linux reports KB
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return rss / 1e9 if sys.platform == "darwin" else rss / 1e6  # macOS: bytes, Linux: KB
 
     train_config = _config.get_config(args.config_name)
     out_root = pathlib.Path(args.out_root).resolve()
     out_root.mkdir(parents=True, exist_ok=True)
 
     combos = list(itertools.product(args.alpha_l, args.alpha_v))
-    # fail on bad alphas before the (slow) checkpoint loading
+    # fail on bad alphas before loading
     for alpha_l, alpha_v in combos:
         mixing_coefficients(alpha_v=alpha_v, alpha_l=alpha_l, alpha_a=1.0)
+
+    def merge_name(alpha_l: float, alpha_v: float) -> str:
+        return f"{args.config_name}_al{alpha_l:.2f}_av{alpha_v:.2f}"
+
+    copy_to = pathlib.Path(args.copy_to) if args.copy_to else None
+    if copy_to:
+        copy_to.mkdir(parents=True, exist_ok=True)
+        if not args.overwrite:
+            done = [c for c in combos if (copy_to / f"{merge_name(*c)}.tar").exists()]
+            combos = [c for c in combos if c not in done]
+            for alpha_l, alpha_v in done:
+                logging.info("Skipping %s: already in %s", merge_name(alpha_l, alpha_v), copy_to)
+            if not combos:
+                logging.info("Nothing to do: every merge is already in %s", copy_to)
+                return
 
     logging.info("Loading checkpoints (once) ...")
     inputs = load_merge_inputs(train_config, [args.vlm_checkpoint, args.vla_checkpoint])
     write_merge_mapping(inputs.expected_flat, out_root / "merge_mapping.json")
+    if copy_to:
+        shutil.copy2(out_root / "merge_mapping.json", copy_to / f"{args.config_name}_merge_mapping.json")
     logging.info("Loaded. Peak RSS so far: %.1f GB", peak_rss_gb())
 
     for index, (alpha_l, alpha_v) in enumerate(combos, start=1):
@@ -709,7 +743,7 @@ def main(argv: list[str] | None = None) -> None:
         model = merge_loaded(inputs, _coefficients_by_group(coefficients))
         out_dir = save_merged_checkpoint(
             model,
-            out_root / f"{args.config_name}_al{alpha_l:.2f}_av{alpha_v:.2f}",
+            out_root / merge_name(alpha_l, alpha_v),
             vla_checkpoint=args.vla_checkpoint,
             overwrite=args.overwrite,
             metadata={
@@ -729,6 +763,17 @@ def main(argv: list[str] | None = None) -> None:
             tar_path = tar_dir(out_dir)
             logging.info("Packed %s", tar_path)
         logging.info("Saved %s | peak RSS %.1f GB", out_dir, peak_rss_gb())
+
+        if copy_to:
+            # copy then rename, so a half-copied file never looks finished
+            partial = copy_to / f"{tar_path.name}.partial"
+            shutil.copy2(tar_path, partial)
+            partial.rename(copy_to / tar_path.name)
+            tar_path.unlink()
+            shutil.rmtree(out_dir)
+            logging.info("Moved %s to %s (local copy deleted)", tar_path.name, copy_to)
+
+    logging.info("Done: %d merge(s) finished", len(combos))
 
 
 if __name__ == "__main__":

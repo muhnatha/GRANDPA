@@ -2,3 +2,7 @@ Proposal_Natha_Revisi2.pdf
 .opencode
 .venv
 __pycache__
+.DS_Store
+.venv-test/
+test_merge.log
+grandpa_closed_loop/

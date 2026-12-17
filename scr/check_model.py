@@ -1,20 +1,13 @@
 """Validate Pi0/Pi05 configurations and checkpoints before parameter merging.
 
-The merge groups below mirror the filters in
-``model_merging.multimodal_linear_interpolation`` so this module can predict
-which parameters that merger would leave unmerged. It can be imported as a
-library or run as a CLI:
+Mirrors the merge groups in model_merging.py to check that every model parameter
+falls in exactly one group. Usable as a library or CLI:
 
     python scr/check_model.py \
         --config-name pi05_libero \
         --checkpoint-dir /path/to/ckpt1 \
         --checkpoint-dir /path/to/ckpt2 \
         --vlm-checkpoint /path/to/pt_224.npz
-
-The important check is coverage: every parameter expected by the model must be
-matched by exactly one merge group. A missing match would leave an abstract
-``jax.ShapeDtypeStruct`` in the merged state; an overlapping match would be
-silently overwritten when the group dictionaries are combined.
 """
 
 from __future__ import annotations
